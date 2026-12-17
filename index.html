@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>body{margin:0}[hidden]{display:none!important}</style></head><body>
+<title>Spin Arena AR</title>
+<meta name="claude:search" content="Spinning top battle game with two physics-driven tops in a bowl stadium. Start, reset and drag to orbit; a hosted copy places the arena in augmented reality.">
+<style>
+/* layout: full-screen 3D view, status bars on top, controls docked at bottom */
+:root{--bg:#10151f;--panel:rgba(16,21,31,.82);--ink:#eef2f8;--mute:#9aa6bb;--a:#ff5a3c;--b:#29c5ff;--go:#ffd23f;color-scheme:dark}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,sans-serif;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+body.seethrough,html.seethrough{background:transparent}
+#cam,#gl{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;padding:calc(10px + env(safe-area-inset-top,0px)) max(16px,env(safe-area-inset-right,0px)) calc(12px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px))}
+.bars{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.bar{background:var(--panel);border-radius:10px;padding:8px 10px;min-width:0}
+.bar b{display:flex;justify-content:space-between;font-variant-numeric:tabular-nums}
+.track{height:8px;background:#2a3346;border-radius:4px;margin-top:6px;overflow:hidden}
+.fill{height:100%;width:100%;background:var(--a)}
+#barB .fill{background:var(--b)}
+#msg{align-self:center;text-align:center;background:var(--panel);border-radius:10px;padding:8px 14px;margin-top:10px;max-width:34em}
+#dock{background:var(--panel);border-radius:14px;padding:10px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;pointer-events:auto}
+button{font:600 15px system-ui,sans-serif;color:var(--ink);background:#2a3346;border:0;border-radius:10px;padding:12px 16px;cursor:pointer}
+button.go{background:var(--go);color:#1a1400}
+button:focus-visible{outline:2px solid var(--go);outline-offset:2px}
+button:disabled{opacity:.45}
+</style>
+<video id="cam" playsinline muted hidden></video>
+<canvas id="gl"></canvas>
+<div id="ui">
+  <div>
+    <div class="bars">
+      <div class="bar" id="barA"><b><span>Blaze</span><span></span></b><div class="track"><div class="fill"></div></div></div>
+      <div class="bar" id="barB"><b><span>Frost</span><span></span></b><div class="track"><div class="fill"></div></div></div>
+    </div>
+    <div style="display:flex;justify-content:center"><div id="msg" role="status">Tap Start battle. Drag to look around, pinch to zoom.</div></div>
+  </div>
+  <div id="dock">
+    <button id="start" class="go">Start battle</button>
+    <button id="reset">Reset</button>
+    <button id="ar">AR mode</button>
+    <button id="smaller" hidden>Smaller</button>
+    <button id="bigger" hidden>Bigger</button>
+    <button id="rescan" hidden>Move arena</button>
+    <button id="exit" hidden>Exit AR</button>
+  </div>
+</div>
+<script>
+"use strict";
+/* ===== 1. CONFIG: tune the game here (units are metres and seconds) ===== */
+const CFG = {
+  arenaR: 0.25, depth: 0.040, base: 0.012, wall: 0.030,
+  topR: 0.036, gravity: 3.2,
+  launchSpin: 300, decay: 4, decayRate: 0.03,
+  wobbleSpin: 120, stopSpin: 35, restitution: 0.85,
+  tops: [ {name:"Blaze", color:[1.0,0.33,0.22]}, {name:"Frost", color:[0.14,0.74,1.0]} ]
+};
+/* ===== 2. PHYSICS: no graphics in here ===== */
+const Physics = (() => {
+  const floorY = r => CFG.base + CFG.depth * (r/CFG.arenaR)**2;
+  const rand = (a,b) => a + Math.random()*(b-a);
+  function makeTop(i){
+    const s = i ? -1 : 1;
+    return {x:s*0.11, z:0, vx:0, vz:0, spin:0, dir:1, angle:i*1.7, tilt:0, phase:i*3, state:"ready", fall:0};
+  }
+  function create(){ return {tops:[makeTop(0),makeTop(1)], running:false, over:false, winner:null, time:0, hits:[], count:0}; }
+  function launch(w){
+    Object.assign(w, create()); w.running = true;
+    const off = rand(0, Math.PI*2);
+    w.tops.forEach((t,i) => {
+      const a = off + i*Math.PI + rand(-0.3,0.3), r = 0.16, v = rand(0.25,0.4);
+      t.x = Math.cos(a)*r; t.z = Math.sin(a)*r;
+      t.vx = -Math.sin(a)*v - Math.cos(a)*0.15; t.vz = Math.cos(a)*v - Math.sin(a)*0.15;
+      t.spin = CFG.launchSpin*rand(0.9,1.1); t.state = "spin";
+    });
+  }
+  function stepTop(t, dt){
+    if (t.state === "ready") return;
+    const r = Math.hypot(t.x,t.z) || 1e-6, nx = t.x/r, nz = t.z/r;
+    const slope = 2*CFG.depth*r/(CFG.arenaR**2);
+    let ax = -CFG.gravity*slope*nx, az = -CFG.gravity*slope*nz;   // bowl pulls toward centre
+    if (t.state === "spin") {
+      const power = Math.min(1, t.spin/CFG.launchSpin);
+      ax += -nz*0.24*power*t.dir; az += nx*0.24*power*t.dir;        // spinning tip makes it circle
+      const drag = 0.6; ax -= t.vx*drag; az -= t.vz*drag;
+      t.spin = Math.max(0, t.spin - (CFG.decay + CFG.decayRate*t.spin)*dt);
+      const weak = Math.max(0, 1 - t.spin/CFG.wobbleSpin);
+      t.tilt += (weak*weak*0.45 - t.tilt)*Math.min(1,dt*3);
+      t.phase += (5 + 14*weak)*dt;
+      if (t.spin < CFG.stopSpin) t.state = "falling";
+    } else {
+      ax -= t.vx*4; az -= t.vz*4;
+      t.fall += dt;
+      t.spin = Math.max(0, t.spin - 40*dt);
+      t.tilt = Math.min(1.25, t.tilt + (0.4 + t.fall*5)*dt);
+      t.phase += Math.max(0, 9 - t.fall*6)*dt;
+      if (t.tilt >= 1.25 && t.fall > 1.4) t.state = "down";
+    }
+    t.vx += ax*dt; t.vz += az*dt;
+    const sp = Math.hypot(t.vx,t.vz); if (sp > 1.4) { t.vx *= 1.4/sp; t.vz *= 1.4/sp; }
+    t.x += t.vx*dt; t.z += t.vz*dt;
+    t.angle += t.dir*Math.min(t.spin, 38)*dt;                      // capped so it does not strobe
+    const lim = CFG.arenaR - CFG.topR, d = Math.hypot(t.x,t.z);
+    if (d > lim) {                                                 // wall bounce
+      const wx = t.x/d, wz = t.z/d, out = t.vx*wx + t.vz*wz;
+      t.x = wx*lim; t.z = wz*lim;
+      if (out > 0) {
+        t.vx -= (1+CFG.restitution)*out*wx; t.vz -= (1+CFG.restitution)*out*wz;
+        if (t.state === "spin") { const kick = out > 0.12 ? 0.00025*t.spin : 0;   /* only real impacts kick */ t.vx -= wz*kick*t.dir; t.vz += wx*kick*t.dir; if (out > 0.12) t.spin = Math.max(0, t.spin - out*14); }
+      }
+    }
+  }
+  function collide(w){
+    const [p,q] = w.tops;
+    if (p.state === "ready") return;
+    let dx = q.x-p.x, dz = q.z-p.z, d = Math.hypot(dx,dz);
+    const min = CFG.topR*2;
+    if (d >= min) return;
+    if (d < 1e-6) { dx = 1; dz = 0; d = 1; }
+    const nx = dx/d, nz = dz/d, push = (min-d)/2;
+    p.x -= nx*push; p.z -= nz*push; q.x += nx*push; q.z += nz*push;
+    const closing = (p.vx-q.vx)*nx + (p.vz-q.vz)*nz;
+    if (closing <= 0) return;
+    const live = (p.state==="spin"?p.spin:0) + (q.state==="spin"?q.spin:0);
+    const burst = 0.00045*live*rand(0.6,1.3);                      // spinning edges throw each other apart
+    const j = (1+CFG.restitution)*closing/2 + burst;
+    p.vx -= j*nx; p.vz -= j*nz; q.vx += j*nx; q.vz += j*nz;
+    const side = burst*0.6;                                        // rim friction deflects sideways
+    p.vx += nz*side*p.dir; p.vz -= nx*side*p.dir; q.vx -= nz*side*q.dir; q.vz += nx*side*q.dir;
+    for (const t of [p,q]) if (t.state==="spin") { t.spin = Math.max(0, t.spin - j*rand(2,24)); t.tilt = Math.min(0.5, t.tilt + j*0.15); }
+    w.hits.push({x:p.x+nx*CFG.topR, z:p.z+nz*CFG.topR, power:Math.min(1,j)});
+    w.count++;
+  }
+  function step(w, dt){
+    if (!w.running) return;
+    w.time += dt;
+    w.tops.forEach(t => stepTop(t, dt));
+    const [a,b] = w.tops;
+    if (a.state==="spin" && b.state==="spin") {                    // gentle pull so they seek each other out
+      const dx=b.x-a.x, dz=b.z-a.z, d=Math.hypot(dx,dz)||1, k=0.9*dt/d;
+      a.vx+=dx*k; a.vz+=dz*k; b.vx-=dx*k; b.vz-=dz*k;
+    }
+    collide(w);
+    if (!w.over) {
+      const up = w.tops.map(t => t.state === "spin");
+      if (!up[0] || !up[1]) { w.over = true; w.winner = up[0] ? 0 : up[1] ? 1 : -1;
+        const [a,b] = w.tops;                   /* same instant: whoever has more spin left takes it */
+        if (w.winner<0 && Math.abs(a.spin-b.spin)>2) w.winner = a.spin>b.spin ? 0 : 1; }
+    }
+  }
+  return {create, launch, step, floorY};
+})();
+/* ===== END PHYSICS ===== */
+
+/* ===== 3. MATH ===== */
+const M = {
+  id: () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+  mul(a,b){ const o=new Float32Array(16); for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;} return o; },
+  move(x,y,z){ const m=M.id(); m[12]=x; m[13]=y; m[14]=z; return m; },
+  scale(s){ const m=M.id(); m[0]=m[5]=m[10]=s; return m; },
+  rotY(a){ const m=M.id(), c=Math.cos(a), s=Math.sin(a); m[0]=c; m[2]=-s; m[8]=s; m[10]=c; return m; },
+  rotX(a){ const m=M.id(), c=Math.cos(a), s=Math.sin(a); m[5]=c; m[6]=s; m[9]=-s; m[10]=c; return m; },
+  persp(fov,asp,n,f){ const t=1/Math.tan(fov/2); return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0]); },
+  look(e,t){ const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]], norm=v=>{const l=Math.hypot(...v)||1;return v.map(x=>x/l)},
+      cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+    const z=norm(sub(e,t)), x=norm(cross([0,1,0],z)), y=cross(z,x);
+    return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -dot(x,e),-dot(y,e),-dot(z,e),1]); }
+};
+
+/* ===== 4. RENDERER (plain WebGL, shared by every mode) ===== */
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl", {alpha:true, antialias:true, xrCompatible:true, premultipliedAlpha:true});
+const Renderer = (() => {
+  if (!gl) return null;
+  const vs = `attribute vec3 p,n; attribute vec4 c; uniform mat4 uP,uV,uM; varying vec3 vN,vW; varying vec4 vC;
+    void main(){ vec4 w=uM*vec4(p,1.); vW=w.xyz; vN=mat3(uM)*n; vC=c; gl_Position=uP*uV*w; }`;
+  const fs = `precision mediump float; varying vec3 vN,vW; varying vec4 vC; uniform vec3 uEye; uniform float uFlat,uAlpha,uGloss;
+    void main(){ vec3 col=vC.rgb; if(uFlat<.5){ vec3 N=normalize(vN), V=normalize(uEye-vW); if(dot(N,V)<0.) N=-N;
+      vec3 L=normalize(vec3(.4,1.,.3)); float d=max(dot(N,L),0.), h=.38+.17*N.y;
+      float s=pow(max(dot(N,normalize(L+V)),0.),48.)*uGloss; col=col*(h+.7*d)+vec3(s); }
+      float a=vC.a*uAlpha; gl_FragColor=vec4(col*a,a); }`;
+  const sh = (t,src) => { const s=gl.createShader(t); gl.shaderSource(s,src); gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER,vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER,fs)); gl.linkProgram(prog); gl.useProgram(prog);
+  const A = ["p","n","c"].map(n => gl.getAttribLocation(prog,n));
+  const U = {}; ["uP","uV","uM","uEye","uFlat","uAlpha","uGloss"].forEach(n => U[n]=gl.getUniformLocation(prog,n));
+  A.forEach(a => gl.enableVertexAttribArray(a));
+
+  function mesh(data){ const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW); return {b, n:data.length/10}; }
+  /* spin a 2D outline [radius,height,colour,alpha] around the vertical axis */
+  function lathe(profile, seg, shape){
+    const out=[];
+    const pt=(k,i)=>{ const a=i/seg*Math.PI*2, [r,y]=profile[k], rr=r*(shape?shape(a,k):1); return [Math.cos(a)*rr, y, Math.sin(a)*rr]; };
+    for(let k=0;k<profile.length-1;k++){
+      const [r0,y0,col,al=1]=profile[k], [r1,y1,,al1=al]=profile[k+1], dr=r1-r0, dy=y1-y0, l=Math.hypot(dr,dy)||1;
+      for(let i=0;i<seg;i++){
+        const color = typeof col==="function" ? col(i) : col;
+        const v=(kk,ii,aa)=>{ const a=ii/seg*Math.PI*2; out.push(...pt(kk,ii), Math.cos(a)*dy/l, -dr/l, Math.sin(a)*dy/l, ...color, aa); };
+        v(k,i,al); v(k+1,i,al1); v(k+1,i+1,al1); v(k,i,al); v(k+1,i+1,al1); v(k,i+1,al);
+      }
+    }
+    return mesh(out);
+  }
+  function stadium(){
+    const R=CFG.arenaR, f=Physics.floorY, P=[];
+    const floor=[0.17,0.20,0.27], line=[0.95,0.76,0.2], lip=[0.62,0.66,0.74], shell=[0.10,0.12,0.17];
+    const rings=[[0,floor],[.05,line],[.075,floor],[.3,[.21,.25,.33]],[.6,line],[.625,floor],[.86,[.30,.20,.24]],[1,lip]];
+    for(const [u,c] of rings) P.push([u*R, f(u*R), c]);
+    // subdivide so the curve is smooth
+    const S=[]; for(let i=0;i<P.length-1;i++) for(let s=0;s<4;s++){ const r=P[i][0]+(P[i+1][0]-P[i][0])*s/4; S.push([r,f(r),P[i][2]]); }
+    const top=f(R)+CFG.wall;
+    S.push([R,f(R),lip],[R+.004,top,lip],[R+.022,top,lip],[R+.026,top-.012,shell],[R+.014,0,shell]);
+    return lathe(S,72);
+  }
+  function topMesh(color){
+    const R=CFG.topR, dark=color.map(v=>v*.45), steel=[.78,.8,.85], white=[.96,.96,.98];
+    const stripes = i => (Math.floor(i/4)%3===0 ? white : color);
+    const notch=(a,k)=>(k>=3&&k<=5) ? 1+.13*Math.pow(Math.abs(Math.cos(a*3)),6)-.05 : 1;
+    return lathe([[0,0,steel],[.14*R,.006,steel],[.45*R,.014,dark],[.92*R,.020,steel],[R,.024,color],[R*.95,.031,stripes],[R*.55,.037,dark],[R*.34,.040,steel],[R*.14,.043,color],[R*.14,.060,steel],[0,.062,steel]],48,notch);
+  }
+  const disc = (r,a) => lathe([[0,0,[0,0,0],a],[r*.55,0,[0,0,0],a*.8],[r,0,[0,0,0],0]],32);
+  const meshes = {
+    stadium: stadium(), tops: CFG.tops.map(t=>topMesh(t.color)),
+    shadow: disc(CFG.topR*1.15,.55), ground: disc(CFG.arenaR*1.4,.6),
+    spark: mesh([-1,0,0,0,1,0,1,.85,.35,1, 1,0,0,0,1,0,1,.85,.35,1, 0,0,1,0,1,0,1,1,.8,1]),
+    reticle: lathe([[CFG.arenaR*.96,.002,[1,.82,.25]],[CFG.arenaR,.002,[1,.82,.25]]],64),
+    grid: (()=>{ const o=[]; const q=(x,z,w,d)=>{ for(const [a,b] of [[0,0],[1,0],[1,1],[0,0],[1,1],[0,1]]) o.push(x+a*w,-.001,z+b*d,0,1,0,.28,.34,.46,.5); };
+      for(let i=-6;i<=6;i++){ q(i*.1-.001,-.6,.002,1.2); q(-.6,i*.1-.001,1.2,.002); } return mesh(o); })()
+  };
+  function draw(m, model, opt={}){
+    gl.bindBuffer(gl.ARRAY_BUFFER, m.b);
+    gl.vertexAttribPointer(A[0],3,gl.FLOAT,false,40,0); gl.vertexAttribPointer(A[1],3,gl.FLOAT,false,40,12); gl.vertexAttribPointer(A[2],4,gl.FLOAT,false,40,24);
+    gl.uniformMatrix4fv(U.uM,false,model);
+    gl.uniform1f(U.uFlat,opt.flat?1:0); gl.uniform1f(U.uAlpha,opt.alpha??1); gl.uniform1f(U.uGloss,opt.gloss??.35);
+    gl.drawArrays(gl.TRIANGLES,0,m.n);
+  }
+  function begin(proj, view, eye){
+    gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(prog); gl.uniformMatrix4fv(U.uP,false,proj); gl.uniformMatrix4fv(U.uV,false,view); gl.uniform3fv(U.uEye,eye);
+  }
+  function scene(base, world, sparks, showGrid){
+    if (showGrid) draw(meshes.grid, base, {flat:true});
+    gl.depthMask(false); draw(meshes.ground, M.mul(base,M.move(0,.001,0)), {flat:true}); gl.depthMask(true);
+    draw(meshes.stadium, base, {gloss:.2});
+    const tilt = r => Math.atan(2*CFG.depth*r/CFG.arenaR**2);
+    gl.depthMask(false);
+    for (const t of world.tops) {
+      const r=Math.hypot(t.x,t.z), a=Math.atan2(t.x,t.z);
+      draw(meshes.shadow, M.mul(base, M.mul(M.move(t.x,Physics.floorY(r)+.0015,t.z), M.mul(M.rotY(a), M.rotX(-tilt(r))))), {flat:true});
+    }
+    gl.depthMask(true);
+    world.tops.forEach((t,i) => {
+      const y = Physics.floorY(Math.hypot(t.x,t.z));
+      /* lean around the tip; lift as it tips so the rim does not sink into the floor */
+      const lift = Math.max(0, t.tilt-.6)*CFG.topR*.55;
+      const lean = M.mul(M.rotY(t.phase), M.mul(M.rotX(t.tilt), M.rotY(t.angle-t.phase)));
+      draw(meshes.tops[i], M.mul(base, M.mul(M.move(t.x,y+lift,t.z), lean)), {gloss:.8});
+    });
+    for (const s of sparks) draw(meshes.spark, M.mul(base, M.mul(M.move(s.x,s.y,s.z), M.mul(M.rotY(s.spin), M.scale(.006*s.life)))), {flat:true});
+  }
+  return {begin, scene, draw, meshes};
+})();
+
+/* ===== 5. GAME STATE AND UI ===== */
+const $ = id => document.getElementById(id);
+const world = Physics.create();
+let sparks = [], lastT = 0, acc = 0, mode = "preview", shown = "";
+const say = text => { $("msg").textContent = text; };
+function startBattle(){
+  if (mode==="ar" && !AR.placed()) return say("Place the arena first: aim at a table or floor, then tap when the gold ring appears.");
+  Physics.launch(world); sparks = []; shown=""; say("Let it rip!");
+}
+function resetBattle(){ Object.assign(world, Physics.create()); sparks=[]; shown=""; say("Ready. Tap Start battle."); }
+function tick(now){
+  const dt = Math.min(0.05, lastT ? (now-lastT)/1000 : 0); lastT = now;
+  acc += dt; const h = 1/240;
+  while (acc >= h) { Physics.step(world, h); acc -= h; }
+  for (const hit of world.hits.splice(0)) {
+    const y = Physics.floorY(Math.hypot(hit.x,hit.z)) + .026;
+    for (let i=0;i<4+hit.power*14;i++) sparks.push({x:hit.x,y,z:hit.z, vx:(Math.random()-.5)*.6, vy:Math.random()*.5, vz:(Math.random()-.5)*.6, spin:Math.random()*6, life:1});
+  }
+  for (const s of sparks) { s.x+=s.vx*dt; s.y+=s.vy*dt; s.z+=s.vz*dt; s.vy-=2*dt; s.life-=dt*2.5; }
+  sparks = sparks.filter(s => s.life>0);
+  ["barA","barB"].forEach((id,i) => {
+    const t = world.tops[i], pct = t.state==="ready" ? 100 : t.state==="spin" ? Math.max(0, Math.min(100, (t.spin-CFG.stopSpin)/(CFG.launchSpin-CFG.stopSpin)*100)) : 0;
+    $(id).querySelector(".fill").style.width = pct+"%";
+    $(id).querySelector("b span:last-child").textContent = t.state==="ready" ? "Ready" : t.state==="spin" ? Math.round(t.spin*9.55)+" rpm" : "Down";
+  });
+  if (world.over && !shown) { shown = world.winner<0 ? "Draw! Both tops stopped." : CFG.tops[world.winner].name+" wins!"; say(shown+" Tap Start battle for a rematch."); }
+}
+
+/* ===== 6. PREVIEW AND CAMERA VIEWS ===== */
+const orbit = {yaw:0.5, pitch:0.75, dist:0.95};
+const look = {on:false, q:null};
+function resize(){
+  const d = Math.min(devicePixelRatio||1, 2), w = Math.round(innerWidth*d), h = Math.round(innerHeight*d);
+  if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
+}
+function flatFrame(now){
+  if (mode==="ar") return;
+  requestAnimationFrame(flatFrame); resize(); tick(now);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null); gl.viewport(0,0,canvas.width,canvas.height);
+  gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const asp = canvas.width/canvas.height, fov = asp<1 ? 1.05 : 0.8;
+  let view, eye;
+  if (mode==="camera" && look.q) {             // phone orientation aims the view; position stays fixed
+    const [x,y,z,w] = look.q;
+    const rot = new Float32Array([1-2*(y*y+z*z),2*(x*y+z*w),2*(x*z-y*w),0, 2*(x*y-z*w),1-2*(x*x+z*z),2*(y*z+x*w),0, 2*(x*z+y*w),2*(y*z-x*w),1-2*(x*x+y*y),0, 0,0,0,1]);
+    const inv = new Float32Array([rot[0],rot[4],rot[8],0, rot[1],rot[5],rot[9],0, rot[2],rot[6],rot[10],0, 0,0,0,1]);
+    eye=[0,0.55,0]; view = M.mul(inv, M.move(0,-0.55,0));
+  } else {
+    const d = orbit.dist*(asp<1 ? Math.min(1.6, 0.85/asp) : 1);
+    eye=[d*Math.cos(orbit.pitch)*Math.sin(orbit.yaw), d*Math.sin(orbit.pitch), d*Math.cos(orbit.pitch)*Math.cos(orbit.yaw)];
+    view = M.look(eye,[0,0.03,0]);
+  }
+  Renderer.begin(M.persp(fov,asp,0.02,20), view, eye);
+  const base = mode==="camera" && look.q ? M.mul(M.move(0,0,-0.6), M.scale(look.scale||1)) : M.id();
+  Renderer.scene(base, world, sparks, mode==="preview");
+}
+const pointers = new Map(); let pinch = 0;
+canvas.addEventListener("pointerdown", e => { pointers.set(e.pointerId,[e.clientX,e.clientY]); canvas.setPointerCapture(e.pointerId); });
+["pointerup","pointercancel"].forEach(n => canvas.addEventListener(n, e => { pointers.delete(e.pointerId); pinch=0; }));
+canvas.addEventListener("pointermove", e => {
+  const p = pointers.get(e.pointerId); if (!p) return;
+  const dx=e.clientX-p[0], dy=e.clientY-p[1]; pointers.set(e.pointerId,[e.clientX,e.clientY]);
+  if (pointers.size===1) { orbit.yaw-=dx*.008; orbit.pitch=Math.max(.12,Math.min(1.5,orbit.pitch+dy*.006)); }
+  else { const [a,b]=[...pointers.values()], d=Math.hypot(a[0]-b[0],a[1]-b[1]); if(pinch) orbit.dist=Math.max(.35,Math.min(2.5,orbit.dist*pinch/d)); pinch=d; }
+});
+canvas.addEventListener("wheel", e => { orbit.dist=Math.max(.35,Math.min(2.5,orbit.dist*(1+Math.sign(e.deltaY)*.08))); }, {passive:true});
+
+function onOrient(e){
+  if (e.alpha==null) return;
+  const D=Math.PI/180, b=e.beta*D, g=e.gamma*D, a=e.alpha*D, scr=(screen.orientation?.angle||0)*D;
+  const mulQ=(p,q)=>[p[3]*q[0]+p[0]*q[3]+p[1]*q[2]-p[2]*q[1], p[3]*q[1]-p[0]*q[2]+p[1]*q[3]+p[2]*q[0], p[3]*q[2]+p[0]*q[1]-p[1]*q[0]+p[2]*q[3], p[3]*q[3]-p[0]*q[0]-p[1]*q[1]-p[2]*q[2]];
+  const c1=Math.cos(b/2),c2=Math.cos(a/2),c3=Math.cos(-g/2),s1=Math.sin(b/2),s2=Math.sin(a/2),s3=Math.sin(-g/2);
+  let q=[s1*c2*c3+c1*s2*s3, c1*s2*c3-s1*c2*s3, c1*c2*s3-s1*s2*c3, c1*c2*c3+s1*s2*s3];
+  q = mulQ(mulQ(q,[-Math.SQRT1_2,0,0,Math.SQRT1_2]), [0,0,Math.sin(-scr/2),Math.cos(-scr/2)]);
+  if (look.yaw0==null) { const [x,y,z,w]=q; look.yaw0=Math.atan2(2*(x*z+w*y), 1-2*(x*x+y*y)); }
+  look.q = mulQ([0,Math.sin(-look.yaw0/2),0,Math.cos(-look.yaw0/2)], q);
+}
+async function startCameraView(){
+  if (window.DeviceOrientationEvent?.requestPermission) { try { await DeviceOrientationEvent.requestPermission(); } catch {} }
+  const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}}, audio:false});
+  const v=$("cam"); v.srcObject=stream; v.hidden=false; await v.play();
+  document.body.classList.add("seethrough"); mode="camera"; look.q=null; look.yaw0=null;
+  addEventListener("deviceorientation", onOrient);
+  $("ar").hidden=true; $("exit").hidden=false;
+  say("Camera view: tilt and turn to look. This phone's browser can't track walking, so the arena follows you.");
+}
+
+/* ===== 7. TRUE AR (WebXR: Android Chrome with ARCore) ===== */
+const AR = (() => {
+  let session=null, space=null, viewer=null, source=null, anchor=null, matrix=null, lastHit=null, scale=1;
+  const upright = (m) => M.move(m[12],m[13],m[14]);
+  async function start(){
+    session = await navigator.xr.requestSession("immersive-ar", {requiredFeatures:["hit-test","local"], optionalFeatures:["dom-overlay","anchors"], domOverlay:{root:$("ui")}});
+    await gl.makeXRCompatible();
+    session.updateRenderState({baseLayer:new XRWebGLLayer(session,gl), depthNear:0.02, depthFar:20});
+    space = await session.requestReferenceSpace("local");
+    viewer = await session.requestReferenceSpace("viewer");
+    source = await session.requestHitTestSource({space:viewer});
+    mode="ar"; matrix=null; anchor=null; lastT=0; resetBattle();
+    session.addEventListener("end", end);
+    session.addEventListener("select", place);
+    session.requestAnimationFrame(frame);
+    ["smaller","bigger","rescan","exit"].forEach(i=>$(i).hidden=false); $("ar").hidden=true;
+    say("Move your phone slowly over a table or floor. When the gold ring appears, tap to place the arena.");
+  }
+  function place(){
+    if (matrix || !lastHit) return;
+    matrix = upright(lastHit.matrix);
+    lastHit.result.createAnchor?.().then(a => { anchor=a; }).catch(()=>{});
+    say("Arena locked in place. Walk around it, then tap Start battle.");
+  }
+  function move(){ anchor?.delete?.(); anchor=null; matrix=null; resetBattle(); say("Aim at a surface and tap to place the arena again."); }
+  function frame(now, f){
+    if (!session) return;
+    session.requestAnimationFrame(frame); tick(now);
+    const layer = session.renderState.baseLayer, pose = f.getViewerPose(space);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    if (!pose) return;
+    lastHit = null;
+    if (!matrix) {
+      for (const r of f.getHitTestResults(source)) {
+        const m = r.getPose(space)?.transform.matrix;
+        if (m && m[5] > 0.9) { lastHit={matrix:m, result:r}; break; }   // only near-level surfaces
+      }
+    } else if (anchor) {
+      const p = f.getPose(anchor.anchorSpace, space); if (p) matrix = upright(p.transform.matrix);
+    }
+    for (const view of pose.views) {
+      const vp = layer.getViewport(view); gl.viewport(vp.x,vp.y,vp.width,vp.height);
+      const e = view.transform.position;
+      Renderer.begin(view.projectionMatrix, view.transform.inverse.matrix, [e.x,e.y,e.z]);
+      if (matrix) Renderer.scene(M.mul(matrix, M.scale(scale)), world, sparks, false);
+      else if (lastHit) Renderer.draw(Renderer.meshes.reticle, M.mul(upright(lastHit.matrix), M.scale(scale)), {flat:true});
+    }
+  }
+  function end(){
+    session=null; mode="preview"; lastT=0;
+    ["smaller","bigger","rescan","exit"].forEach(i=>$(i).hidden=true); $("ar").hidden=false;
+    resetBattle(); requestAnimationFrame(flatFrame);
+  }
+  return {start, move, exit:()=>session?.end(), placed:()=>!!matrix, resize:k=>{ scale=Math.max(.5,Math.min(3,scale*k)); }};
+})();
+
+async function enterAR(){
+  $("ar").disabled = true;
+  try {
+    let real = false; try { real = await navigator.xr?.isSessionSupported("immersive-ar"); } catch {}
+    if (real) await AR.start(); else await startCameraView();
+  } catch (err) {
+    say(window.self!==window.top ? "This preview link can't use the camera. Host index.html (steps in the chat) to play in AR."
+      : "AR could not start ("+(err.name||"error")+"). Allow the camera, and open the game from an https:// address.");
+  }
+  $("ar").disabled = false;
+}
+$("start").onclick = startBattle;
+$("reset").onclick = resetBattle;
+$("ar").onclick = enterAR;
+$("smaller").onclick = () => AR.resize(1/1.2);
+$("bigger").onclick = () => AR.resize(1.2);
+$("rescan").onclick = () => AR.move();
+$("exit").onclick = () => mode==="ar" ? AR.exit() : location.reload();
+$("dock").addEventListener("beforexrselect", e => e.preventDefault());   // button taps must not place the arena
+if (Renderer) requestAnimationFrame(flatFrame); else say("This browser has 3D graphics (WebGL) turned off.");
+</script>
+
+</body></html>
